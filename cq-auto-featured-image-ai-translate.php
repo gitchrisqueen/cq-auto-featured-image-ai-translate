@@ -2,7 +2,7 @@
 /**
  * Plugin Name: CQ Auto Featured Image + AI Translate
  * Description: Full multilingual content repair tool with background queue processing for featured images, Polylang relationships, missing translations, and OpenAI translation automation.
- * Version: 1.11.2
+ * Version: 1.12.0
  * Author: Christopher Queen / ChatGPT
  * Requires at least: 6.0
  * Requires PHP: 7.4
