@@ -1,0 +1,45 @@
+name: Deploy
+
+# Deploys to the live host ONLY when a GitHub release is PUBLISHED.
+# Draft releases (created by ci-release.yml on pushes to main) do nothing until
+# published, and prereleases are explicitly excluded below. This reuses the exact
+# SFTP deploy mechanism and secrets that the old push-to-main deploy used.
+on:
+  release:
+    types: [published]
+
+# Never let two live-site deploys overlap.
+concurrency:
+  group: deploy-live-site
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to host (SFTP)
+    runs-on: ubuntu-latest
+    # Full releases only; publishing a prerelease must not touch the live site.
+    if: ${{ !github.event.release.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Deploy exactly the commit that was released.
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Deploy via rsync over SSH
+        uses: easingthemes/ssh-deploy@v6.0.3
+        with:
+          SSH_PRIVATE_KEY: ${{ secrets.SFTP_SSH_KEY }}
+          REMOTE_HOST: ${{ secrets.SFTP_HOST }}
+          REMOTE_USER: ${{ secrets.SFTP_USER }}
+          REMOTE_PORT: ${{ secrets.SFTP_PORT }}
+          TARGET: ${{ secrets.SFTP_REMOTE_PATH }}
+          SOURCE: "./"
+          # -r recurse, -l symlinks, -t times, -z compress, -v verbose.
+          # No -p/-g/-o: shared hosts often reject perm/owner changes.
+          ARGS: "-rltzv --delete"
+          # Comma-separated, NO spaces (the action splits on "," verbatim).
+          # Mirrors .distignore.
+          EXCLUDE: ".git/,.github/,.claude/,.gitignore,.gitattributes,.distignore,composer.json,composer.lock,phpcs.xml.dist,phpcs.xml,vendor/,node_modules/,README.md,CHANGELOG.md,.DS_Store,*.zip"

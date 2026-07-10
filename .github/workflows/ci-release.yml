@@ -1,0 +1,146 @@
+name: CI & Release
+
+# Run checks on every PR and on pushes to main.
+# Pushes to main that pass checks build the plugin zip and create/refresh a DRAFT
+# GitHub release tagged v<plugin header version> with the zip attached.
+# Nothing is deployed from here: publishing that release triggers deploy.yml,
+# which reuses the existing SFTP deploy mechanism and secrets.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+# Never let two runs on the same branch overlap.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: PHP lint (php ${{ matrix.php }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['7.4', '8.0', '8.1', '8.2']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+
+      - name: Lint all PHP files
+        run: |
+          find . -path ./vendor -prune -o -name '*.php' -print0 \
+            | xargs -0 -n1 -P4 php -l
+
+  phpcs:
+    name: WordPress Coding Standards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          coverage: none
+          tools: composer:v2
+
+      - name: Get Composer cache directory
+        id: composer-cache
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.composer-cache.outputs.dir }}
+          key: composer-${{ hashFiles('composer.lock', 'composer.json') }}
+          restore-keys: composer-
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Run PHPCS
+        run: vendor/bin/phpcs -q
+
+  release:
+    name: Package & draft release
+    needs: [lint, phpcs]
+    runs-on: ubuntu-latest
+    # Only real pushes to main (and manual dispatch on main); never on PRs.
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Full history so existing tags are visible.
+
+      - name: Read plugin version from header
+        id: version
+        run: |
+          VERSION=$(sed -n 's/^ \* Version:[[:space:]]*//p' cq-auto-featured-image-ai-translate.php | head -n1 | tr -d '[:space:]')
+          if [ -z "$VERSION" ]; then
+            echo "Could not read Version from the plugin header." >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Check README stable tag matches plugin header version
+        run: |
+          STABLE=$(sed -n 's/^Stable tag:[[:space:]]*//p' README.md | head -n1 | tr -d '[:space:]')
+          if [ "$STABLE" != "${{ steps.version.outputs.version }}" ]; then
+            echo "README.md 'Stable tag: $STABLE' does not match the plugin header version '${{ steps.version.outputs.version }}'. Keep them in sync." >&2
+            exit 1
+          fi
+
+      - name: Skip if this version is already tagged
+        id: guard
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists (this version was already published). Bump the plugin header version to cut a new release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build plugin zip
+        if: steps.guard.outputs.skip == 'false'
+        run: |
+          mkdir -p dist/cq-auto-featured-image-ai-translate
+          # Package exactly what the SFTP deploy ships: everything except .distignore paths.
+          rsync -a --exclude-from=.distignore --exclude=dist ./ dist/cq-auto-featured-image-ai-translate/
+          cd dist
+          zip -rq "cq-auto-featured-image-ai-translate-${{ steps.version.outputs.version }}.zip" cq-auto-featured-image-ai-translate
+
+      - name: Create or refresh draft release
+        if: steps.guard.outputs.skip == 'false'
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          # Drop any stale draft for this tag so repeat pushes to main refresh it
+          # instead of piling up duplicate drafts.
+          DRAFT_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\" and .draft == true) | .id" | head -n1)
+          if [ -n "$DRAFT_ID" ]; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/$DRAFT_ID"
+          fi
+          gh release create "$TAG" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --generate-notes \
+            "dist/cq-auto-featured-image-ai-translate-${{ steps.version.outputs.version }}.zip"
+          echo "Draft release $TAG created. Publish it on GitHub to deploy to the live site."
