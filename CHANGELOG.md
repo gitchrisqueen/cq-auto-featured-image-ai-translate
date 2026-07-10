@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.12.0
+- Auto-translation is now configurable from the settings page: a master "Enable auto-translation" toggle plus one checkbox per Polylang target language.
+- The master toggle defaults ON, and until the settings are saved once all target languages are enabled, so upgrading preserves the previous always-translate behavior.
+- When the toggle is off or a language is unchecked, no NEW translations are created or updated for it (new-post translation, hourly backfill, Audit & Repair translation creation, and source-change re-translation are all gated). Existing translations are never unpublished or deleted.
+- Featured-image processing is unchanged and unaffected by the new toggles.
+- CI/CD: pushes to main no longer deploy to the live site. They now build the plugin zip and create a DRAFT GitHub release tagged from the plugin header version; deployment (same SFTP mechanism and secrets) runs only when that release is published. Prereleases never deploy.
+
 ## 1.11.2
 - Source-post candidate selection (`get_source_post_ids`) now requires an exact source-language match; posts with no language assigned are no longer included. Image-repair candidate selection is unchanged and still spans all languages by design.
 

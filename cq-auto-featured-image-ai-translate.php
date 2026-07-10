@@ -2,7 +2,7 @@
 /**
  * Plugin Name: CQ Auto Featured Image + AI Translate
  * Description: Full multilingual content repair tool with background queue processing for featured images, Polylang relationships, missing translations, and OpenAI translation automation.
- * Version: 1.11.2
+ * Version: 1.12.0
  * Author: Christopher Queen / ChatGPT
  * Requires at least: 6.0
  * Requires PHP: 7.4
@@ -20,6 +20,8 @@ final class CQ_Auto_Featured_Image_AI_Translate {
     const OPTION_USE_CUSTOM_MODEL = 'cq_afi_use_custom_model';
     const OPTION_MODEL_VALIDATION = 'cq_afi_model_validation';
     const OPTION_SOURCE_LANG = 'cq_afi_source_lang';
+    const OPTION_TRANSLATION_ENABLED = 'cq_afi_translation_enabled';
+    const OPTION_ENABLED_TARGET_LANGS = 'cq_afi_enabled_target_languages';
     const OPTION_MIN_IMAGE_SCORE = 'cq_afi_min_image_score';
     const OPTION_BATCH_SIZE = 'cq_afi_batch_size';
     const OPTION_JOB_STATUS = 'cq_afi_job_status';
@@ -142,6 +144,12 @@ final class CQ_Auto_Featured_Image_AI_Translate {
             update_option(self::OPTION_SOURCE_LANG, 'en');
         }
 
+        // Master translation toggle defaults ON so upgrading from a version where
+        // translation ran unconditionally does not silently change behavior.
+        if (get_option(self::OPTION_TRANSLATION_ENABLED, null) === null) {
+            update_option(self::OPTION_TRANSLATION_ENABLED, 1);
+        }
+
         if (!get_option(self::OPTION_MIN_IMAGE_SCORE)) {
             update_option(self::OPTION_MIN_IMAGE_SCORE, 45);
         }
@@ -217,6 +225,17 @@ final class CQ_Auto_Featured_Image_AI_Translate {
             'default' => 'en',
         ]);
 
+        register_setting('cq_afi_settings', self::OPTION_TRANSLATION_ENABLED, [
+            'type' => 'integer',
+            'sanitize_callback' => 'absint',
+            'default' => 1,
+        ]);
+
+        register_setting('cq_afi_settings', self::OPTION_ENABLED_TARGET_LANGS, [
+            'type' => 'array',
+            'sanitize_callback' => [__CLASS__, 'sanitize_enabled_target_languages'],
+        ]);
+
         register_setting('cq_afi_settings', self::OPTION_MIN_IMAGE_SCORE, [
             'type' => 'integer',
             'sanitize_callback' => 'absint',
@@ -238,6 +257,23 @@ final class CQ_Auto_Featured_Image_AI_Translate {
         }
 
         return sanitize_text_field($value);
+    }
+
+    public static function sanitize_enabled_target_languages($value): array {
+        // If Polylang is unavailable no language checkboxes were rendered, so keep the
+        // saved value instead of wiping it (mirrors sanitize_api_key's keep-on-blank behavior).
+        if (!self::polylang_available()) {
+            $existing = get_option(self::OPTION_ENABLED_TARGET_LANGS, null);
+            return is_array($existing) ? array_values(array_map('sanitize_key', $existing)) : [];
+        }
+
+        if (!is_array($value)) {
+            return []; // Nothing checked: every target language is disabled.
+        }
+
+        $languages = (array) pll_languages_list(['fields' => 'slug']);
+
+        return array_values(array_unique(array_intersect(array_map('sanitize_key', $value), $languages)));
     }
 
     public static function handle_log_export(): void {
@@ -570,6 +606,22 @@ final class CQ_Auto_Featured_Image_AI_Translate {
         $selected_model = (string) get_option(self::OPTION_MODEL, self::DEFAULT_MODEL);
         $custom_model = (string) get_option(self::OPTION_CUSTOM_MODEL, '');
         $use_custom = (int) get_option(self::OPTION_USE_CUSTOM_MODEL, 0);
+        $translation_enabled = (int) get_option(self::OPTION_TRANSLATION_ENABLED, 1);
+        $enabled_targets = self::get_enabled_target_languages();
+
+        $target_language_choices = [];
+        if (self::polylang_available()) {
+            $slugs = (array) pll_languages_list(['fields' => 'slug']);
+            $names = (array) pll_languages_list(['fields' => 'name']);
+            $source_slug = self::get_source_language_slug();
+
+            foreach ($slugs as $i => $slug) {
+                if ($slug === $source_slug) {
+                    continue;
+                }
+                $target_language_choices[$slug] = isset($names[$i]) ? (string) $names[$i] : (string) $slug;
+            }
+        }
         $counts = self::get_dashboard_counts();
         $job = self::get_job_status();
         $validation = get_option(self::OPTION_MODEL_VALIDATION, []);
@@ -817,6 +869,52 @@ final class CQ_Auto_Featured_Image_AI_Translate {
                             <p class="description">
                                 Must match your Polylang source/default language slug, usually <code>en</code>.
                             </p>
+                        </td>
+                    </tr>
+
+                    <tr>
+                        <th scope="row">Auto-Translation</th>
+                        <td>
+                            <label>
+                                <input type="checkbox"
+                                       name="<?php echo esc_attr(self::OPTION_TRANSLATION_ENABLED); ?>"
+                                       value="1"
+                                       <?php checked($translation_enabled, 1); ?> />
+                                Enable auto-translation
+                            </label>
+                            <p class="description">
+                                Master switch for all AI translation work: new-post translation, hourly backfill,
+                                translations created by Audit &amp; Repair, and re-translation of updated source posts.
+                                Turning this off only stops NEW translation work &mdash; existing translations are never
+                                unpublished or deleted. Featured-image processing is unaffected.
+                            </p>
+                        </td>
+                    </tr>
+
+                    <tr>
+                        <th scope="row">Target Languages</th>
+                        <td>
+                            <?php if ($target_language_choices): ?>
+                                <?php foreach ($target_language_choices as $lang_slug => $lang_label): ?>
+                                    <label style="display:inline-block;margin:0 16px 6px 0;">
+                                        <input type="checkbox"
+                                               name="<?php echo esc_attr(self::OPTION_ENABLED_TARGET_LANGS); ?>[]"
+                                               value="<?php echo esc_attr($lang_slug); ?>"
+                                               <?php checked(in_array($lang_slug, $enabled_targets, true)); ?> />
+                                        <?php echo esc_html($lang_label . ' (' . $lang_slug . ')'); ?>
+                                    </label>
+                                <?php endforeach; ?>
+                                <p class="description">
+                                    Auto-translation only creates or updates translations for checked languages;
+                                    unchecked languages are left exactly as they are. Until these settings are saved
+                                    for the first time, all target languages are enabled (matches pre-1.12 behavior).
+                                    A language added to Polylang after saving must be checked here before it is auto-translated.
+                                </p>
+                            <?php else: ?>
+                                <p class="description">
+                                    Polylang is not active (or has no target languages), so there are no target languages to configure.
+                                </p>
+                            <?php endif; ?>
                         </td>
                     </tr>
 
@@ -1863,8 +1961,10 @@ final class CQ_Auto_Featured_Image_AI_Translate {
         if (self::polylang_available() && $is_source && $languages && count($languages) > 1) {
             $map = self::get_existing_translation_map($post_id, $source_lang, $languages);
             $orphans = self::get_orphan_translations_for_source($post_id, $source_lang);
+            $enabled_targets = self::get_enabled_target_languages();
             $has_alt = false;
             $missing_any = false;
+            $missing_enabled = false;
             $relinkable = false;
 
             foreach ($languages as $target_lang) {
@@ -1880,6 +1980,9 @@ final class CQ_Auto_Featured_Image_AI_Translate {
                 // Not linked: it is missing unless an orphaned translation can be relinked.
                 $agg['total_missing_language_versions']++;
                 $missing_any = true;
+                if (in_array($target_lang, $enabled_targets, true)) {
+                    $missing_enabled = true;
+                }
                 if (!empty($orphans[$target_lang])) {
                     $has_alt = true; // An alternative exists, just not linked yet.
                     $relinkable = true;
@@ -1890,9 +1993,10 @@ final class CQ_Auto_Featured_Image_AI_Translate {
                 $agg['source_posts_without_any_translation']++;
             }
 
-            // Queue one fill pass whenever any language is missing or merely unlinked.
+            // Queue one fill pass whenever an ENABLED language is missing or merely unlinked.
             // translate_post_if_needed() will relink orphans first, then create the rest.
-            if ($missing_any) {
+            // Disabled languages (or a disabled master toggle) are left untouched.
+            if ($missing_any && $missing_enabled && self::is_translation_enabled()) {
                 $items[] = [
                     'type' => 'source_without_translation',
                     'post_id' => $post_id,
@@ -2425,6 +2529,8 @@ final class CQ_Auto_Featured_Image_AI_Translate {
         }
 
         if (self::polylang_available() && $languages && count($languages) > 1) {
+            $enabled_targets = self::get_enabled_target_languages();
+
             foreach ($post_ids as $post_id) {
                 $post_id = (int) $post_id;
                 $lang = pll_get_post_language($post_id);
@@ -2434,6 +2540,7 @@ final class CQ_Auto_Featured_Image_AI_Translate {
 
                 $map = self::get_existing_translation_map($post_id, $source_lang, $languages);
                 $has_alt = false;
+                $missing_enabled = false;
 
                 foreach ($languages as $target_lang) {
                     if ($target_lang === $source_lang) {
@@ -2443,22 +2550,30 @@ final class CQ_Auto_Featured_Image_AI_Translate {
                         $has_alt = true;
                     } else {
                         $total_missing_language_versions++;
+                        if (in_array($target_lang, $enabled_targets, true)) {
+                            $missing_enabled = true;
+                        }
                     }
                 }
 
                 if (!$has_alt) {
                     $source_posts_without_any_translation++;
-                    $items[] = [
-                        'type' => 'source_without_translation',
-                        'post_id' => $post_id,
-                        'lang' => $source_lang,
-                        'message' => 'Source post has no translated alternatives.',
-                        'action' => 'repair_missing_translation',
-                    ];
-                    $queue[] = [
-                        'type' => 'repair_missing_translation',
-                        'post_id' => $post_id,
-                    ];
+
+                    // Only queue creation when the master toggle is on and at least one
+                    // MISSING language is enabled; disabled languages are left untouched.
+                    if (self::is_translation_enabled() && $missing_enabled) {
+                        $items[] = [
+                            'type' => 'source_without_translation',
+                            'post_id' => $post_id,
+                            'lang' => $source_lang,
+                            'message' => 'Source post has no translated alternatives.',
+                            'action' => 'repair_missing_translation',
+                        ];
+                        $queue[] = [
+                            'type' => 'repair_missing_translation',
+                            'post_id' => $post_id,
+                        ];
+                    }
                 }
             }
         }
@@ -3147,7 +3262,7 @@ final class CQ_Auto_Featured_Image_AI_Translate {
             ]);
         }
 
-        if (count($ids) < $limit && self::polylang_available()) {
+        if (count($ids) < $limit && self::polylang_available() && self::is_translation_enabled() && self::get_enabled_target_languages()) {
             $source_posts = self::get_source_post_ids(-1);
             $source_lang = self::get_source_language_slug();
             $languages = pll_languages_list(['fields' => 'slug']);
@@ -3774,6 +3889,12 @@ final class CQ_Auto_Featured_Image_AI_Translate {
             return $result;
         }
 
+        if (!self::is_translation_enabled()) {
+            $result['skipped'] = 1;
+            self::log('info', 'Translation skipped because auto-translation is disabled in settings.', $source_post_id);
+            return $result;
+        }
+
         $source_lang = self::get_source_language_slug();
         $current_lang = pll_get_post_language($source_post_id);
 
@@ -3829,6 +3950,10 @@ final class CQ_Auto_Featured_Image_AI_Translate {
         foreach ($languages as $target_lang) {
             if ($target_lang === $source_lang || !empty($translation_map[$target_lang])) {
                 continue; // Source language, or already linked in Polylang.
+            }
+
+            if (!self::is_target_language_enabled($target_lang)) {
+                continue; // Language disabled in settings: leave it completely untouched.
             }
 
             // Prefer relinking an existing orphaned translation over creating a duplicate.
@@ -3901,6 +4026,11 @@ final class CQ_Auto_Featured_Image_AI_Translate {
             return;
         }
 
+        if (!self::is_translation_enabled()) {
+            self::log('info', 'Re-translation not scheduled because auto-translation is disabled in settings.', $source_post_id);
+            return;
+        }
+
         if (wp_next_scheduled(self::RETRANSLATE_EVENT, [$source_post_id])) {
             return; // Already queued for this post.
         }
@@ -3952,6 +4082,12 @@ final class CQ_Auto_Featured_Image_AI_Translate {
             return $result;
         }
 
+        if (!self::is_translation_enabled()) {
+            $result['skipped'] = 1;
+            self::log('info', 'Re-translation skipped because auto-translation is disabled in settings.', $source_post_id);
+            return $result;
+        }
+
         $source_post = get_post($source_post_id);
         if (!$source_post) {
             $result['errors'] = 1;
@@ -3990,6 +4126,10 @@ final class CQ_Auto_Featured_Image_AI_Translate {
         foreach ($languages as $target_lang) {
             if ($target_lang === $source_lang) {
                 continue;
+            }
+
+            if (!self::is_target_language_enabled($target_lang)) {
+                continue; // Language disabled in settings: leave the existing translation untouched.
             }
 
             $target_id = isset($map[$target_lang]) ? (int) $map[$target_lang] : 0;
@@ -4070,6 +4210,37 @@ final class CQ_Auto_Featured_Image_AI_Translate {
 
     private static function get_source_language_slug(): string {
         return sanitize_key(get_option(self::OPTION_SOURCE_LANG, 'en') ?: 'en');
+    }
+
+    private static function is_translation_enabled(): bool {
+        return (int) get_option(self::OPTION_TRANSLATION_ENABLED, 1) === 1;
+    }
+
+    /**
+     * Target languages (source language excluded) that auto-translation is allowed to
+     * create or update. Until the setting is saved for the first time the option is
+     * absent and every target language is enabled, matching pre-1.12 behavior on upgrade.
+     */
+    private static function get_enabled_target_languages(): array {
+        if (!self::polylang_available()) {
+            return [];
+        }
+
+        $source_lang = self::get_source_language_slug();
+        $languages = (array) pll_languages_list(['fields' => 'slug']);
+        $targets = array_values(array_diff($languages, [$source_lang]));
+
+        $saved = get_option(self::OPTION_ENABLED_TARGET_LANGS, null);
+
+        if (!is_array($saved)) {
+            return $targets; // Never saved: all target languages enabled.
+        }
+
+        return array_values(array_intersect($targets, array_map('sanitize_key', $saved)));
+    }
+
+    private static function is_target_language_enabled(string $lang): bool {
+        return in_array($lang, self::get_enabled_target_languages(), true);
     }
 
     private static function get_existing_translation_map(int $source_post_id, string $source_lang, array $languages): array {
